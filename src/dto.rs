@@ -95,13 +95,23 @@ pub fn deserialize_music_dirs(
     str_value: &str,
     previous_dirs: &[MusicDir],
 ) -> Result<Vec<MusicDir>> {
-    #[derive(Deserialize)]
-    struct Toml(HashMap<PathBuf, MusicDir>);
-
-    let res = toml::from_str::<Toml>(str_value)?.0;
+    let res = parse_music_dirs_map(str_value)?;
     validate(previous_dirs, &res)?;
 
     Ok(res.into_values().collect())
+}
+
+/// Parse a TOML config into music dirs without validating against a previous scan.
+/// Used by the non-interactive `apply` command.
+pub fn parse_music_dirs(str_value: &str) -> Result<Vec<MusicDir>> {
+    Ok(parse_music_dirs_map(str_value)?.into_values().collect())
+}
+
+fn parse_music_dirs_map(str_value: &str) -> Result<HashMap<PathBuf, MusicDir>> {
+    #[derive(Deserialize)]
+    struct Toml(HashMap<PathBuf, MusicDir>);
+
+    Ok(toml::from_str::<Toml>(str_value)?.0)
 }
 
 fn validate(previous_dirs: &[MusicDir], res: &HashMap<PathBuf, MusicDir>) -> Result<()> {

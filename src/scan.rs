@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub fn scan_dirs(path: PathBuf) -> Result<Vec<MusicDir>> {
+pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<Vec<MusicDir>> {
     let (result_sender, result_receiver) = crossbeam_channel::unbounded::<Result<MusicDir>>();
     let (subdir_sender, subdir_receiver) = crossbeam_channel::unbounded::<PathBuf>();
 
@@ -25,7 +25,9 @@ pub fn scan_dirs(path: PathBuf) -> Result<Vec<MusicDir>> {
         let idle = Arc::clone(&idle);
 
         thread_handles.push(std::thread::spawn(move || {
-            eprintln!("Started thread [{idx}]");
+            if verbose {
+                eprintln!("Started thread [{idx}]");
+            }
 
             loop {
                 let idle_threads = idle.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -37,20 +39,26 @@ pub fn scan_dirs(path: PathBuf) -> Result<Vec<MusicDir>> {
                         },
                         Err(_) => {
                             if idle_threads == cpus {
-                                eprintln!("Thread {idx} timed out getting new dir, it will quit");
+                                if verbose {
+                                    eprintln!("Thread {idx} timed out getting new dir, it will quit");
+                                }
                                 break;
                             } else {
-                                eprintln!(
-                                    "Thread {idx} timed out getting new dir but there are {} active threads so it will not quit",
-                                    cpus - idle_threads
-                                );
+                                if verbose {
+                                    eprintln!(
+                                        "Thread {idx} timed out getting new dir but there are {} active threads so it will not quit",
+                                        cpus - idle_threads
+                                    );
+                                }
                                 idle.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                                 continue;
                             }
                         }
                     };
 
-                eprintln!("Thread {idx}: Scanning directory [{subdir:?}]");
+                if verbose {
+                    eprintln!("Thread {idx}: Scanning directory [{subdir:?}]");
+                }
                 let result: Result<(Option<MusicDir>, Vec<PathBuf>)> = scan_dir(&subdir);
 
                 match result {
@@ -70,7 +78,9 @@ pub fn scan_dirs(path: PathBuf) -> Result<Vec<MusicDir>> {
                 }
             }
 
-            eprintln!("Thread {idx} exit");
+            if verbose {
+                eprintln!("Thread {idx} exit");
+            }
         }));
     }
 

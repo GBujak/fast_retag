@@ -7,6 +7,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1.0.89"
+clap = { version = "4.5", features = ["derive"] }
 askama = "0.12.1"
 chrono = "0.4.38"
 crossbeam-channel = "0.5.14"

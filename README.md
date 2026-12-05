@@ -17,6 +17,36 @@ rescaled to a `512x512px` `JPEG` and embedded into the `.mp3` files.
 You can change the tags and cover images for multiple directories at the same
 time.
 
+## Usage
+
+### Interactive (default)
+
+```
+fast_retag [--yes]
+```
+
+Scans the current directory, opens the generated config in your `$EDITOR`,
+and asks for confirmation before saving. `--yes` skips the confirmation
+prompts.
+
+### Non-interactive (`scan` / `apply`)
+
+For scripting or automation, split the workflow into two steps:
+
+```
+# 1. Generate a config (stdout, or a file with --out)
+fast_retag scan [path] [--out config.toml]
+
+# 2. Edit the TOML, then apply it
+fast_retag apply config.toml [--dry-run]
+```
+
+`apply` never prompts and `--dry-run` prints what would be saved without
+writing anything. Add `--verbose` to see scan progress/thread logging on
+stderr (off by default, so stdout/config files stay clean). Note that `apply` resolves paths relative to the current
+working directory, so run it from the same directory the config was generated
+in.
+
 Example:
 
 ```toml
