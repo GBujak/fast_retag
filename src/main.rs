@@ -4,9 +4,8 @@ use clap::{Parser, Subcommand};
 use dto::MusicDir;
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::str::FromStr;
 
-use crate::dto::{AlbumMetadata, MusicFile, TrackMetadata};
+use crate::dto::{MusicFile, TrackMetadata};
 
 mod dto;
 mod mp3_tags;
@@ -23,12 +22,18 @@ mod scan;
                     2. edit config.toml                     # change metadata in place\n\
                     3. fast_retag apply config.toml         # write tags to the mp3 files\n\n\
                   `scan` writes the TOML config to stdout (or --out); all logging goes to\n\
-                  stderr, so stdout is always clean. `apply` never prompts. Config paths\n\
-                  are relative to the working directory, so run `apply` from the same\n\
-                  directory `scan` was run in. Without a subcommand, the tool runs in\n\
-                  interactive mode (opens your $EDITOR)."
+                  stderr, so stdout is always clean. `apply` never prompts. The config\n\
+                  records the (absolute) directory it was scanned from as `base_path`,\n\
+                  with per-directory paths relative to it, so `apply` works from any\n\
+                  working directory; `--root` overrides `base_path` if the music\n\
+                  has moved. Without a subcommand, the tool runs in interactive mode\n\
+                  (opens your $EDITOR) on PATH (default `.`)."
 )]
 struct Cli {
+    /// Directory to scan in interactive mode (ignored with scan/apply subcommands)
+    #[arg(default_value = ".")]
+    path: PathBuf,
+
     /// Skip confirmation prompts (interactive mode only; no effect on scan/apply)
     #[arg(short, long)]
     yes: bool,
@@ -49,6 +54,9 @@ enum Command {
                       their current tags as a TOML config.\n\n\
                       Output goes to stdout (or --out FILE); all logging goes to stderr, \n\
                       so plain `fast_retag scan` is safe to capture as pure TOML.\n\n\
+                      The generated config records the scanned directory as an absolute\n\
+                      `base_path` and stores per-directory paths relative to it, so it can\n\
+                      be applied from any working directory.\n\n\
                       Example: fast_retag scan ./music --out config.toml",
         after_help = "Exit code is 0 on success, non-zero on failure."
     )]
@@ -69,7 +77,9 @@ enum Command {
                       place: the set of directories, files, and image files must not change\n\
                       (only metadata values, track order, and use_as_cover may change).\n\
                       Track numbers are assigned by position in the music_files list.\n\
-                      Paths in the config are resolved relative to the current directory.\n\n\
+                      Per-directory paths are resolved against the `base_path` recorded\n\
+                      in the config by `scan`, not against the current directory. Use\n\
+                      `--root` to override it (e.g. after moving the music).\n\n\
                       Example: fast_retag scan --out config.toml && fast_retag apply config.toml",
         after_help = "Exit code is 0 on success, non-zero on failure."
     )]
@@ -80,6 +90,12 @@ enum Command {
         /// Show what would be saved without writing anything
         #[arg(long)]
         dry_run: bool,
+
+        /// Override the `base_path` recorded in the config (e.g. if the music
+        /// was moved since scanning). Relative directory paths are resolved
+        /// against this directory instead.
+        #[arg(long, visible_alias = "base-path")]
+        root: Option<PathBuf>,
     },
 }
 
@@ -88,15 +104,20 @@ fn main() -> Result<()> {
 
     match cli.command {
         Some(Command::Scan { path, out }) => scan_command(path, out, cli.verbose),
-        Some(Command::Apply { config, dry_run }) => apply_command(config, dry_run),
-        None => interactive_command(cli.yes, cli.verbose),
+        Some(Command::Apply {
+            config,
+            dry_run,
+            root,
+        }) => apply_command(config, dry_run, root),
+        None => interactive_command(cli.path, cli.yes, cli.verbose),
     }
 }
 
 fn scan_command(path: PathBuf, out: Option<PathBuf>, verbose: bool) -> Result<()> {
-    let dirs = scan::scan_dirs(path, verbose)?;
+    let (base, dirs) = scan::scan_dirs(path, verbose)?;
 
     let mut buffer = String::with_capacity(4096);
+    buffer.push_str(&dto::render_config_header(&base));
     for dir in &dirs {
         dir.render_into(&mut buffer)?;
     }
@@ -118,33 +139,43 @@ fn scan_command(path: PathBuf, out: Option<PathBuf>, verbose: bool) -> Result<()
     Ok(())
 }
 
-fn apply_command(config: PathBuf, dry_run: bool) -> Result<()> {
+fn apply_command(config: PathBuf, dry_run: bool, root: Option<PathBuf>) -> Result<()> {
     let contents = std::fs::read_to_string(&config)
         .with_context(|| format!("Failed to read config {}", config.display()))?;
 
-    let dirs = dto::parse_music_dirs(&contents)
+    let parsed = dto::parse_music_dirs(&contents)
         .with_context(|| format!("Failed to parse config {}", config.display()))?;
 
-    print_dirs_info(&dirs, "==> Will save following metadata:");
+    // `--root` wins over the recorded `base_path`, for music moved since the scan.
+    let base_path = match root {
+        Some(root) => Some(
+            std::fs::canonicalize(&root)
+                .with_context(|| format!("Failed to resolve --root {}", root.display()))?,
+        ),
+        None => parsed.base_path,
+    };
+
+    print_dirs_info(&parsed.dirs, base_path.as_deref(), "==> Will save following metadata:");
 
     if dry_run {
         println!("Dry run: no changes written.");
         return Ok(());
     }
 
-    mp3_tags::save_music_dirs(dirs)?;
+    mp3_tags::save_music_dirs(parsed.dirs, base_path.as_deref())?;
 
     Ok(())
 }
 
-fn interactive_command(skip_confirm: bool, verbose: bool) -> Result<()> {
+fn interactive_command(path: PathBuf, skip_confirm: bool, verbose: bool) -> Result<()> {
     let mut buffer = String::with_capacity(4096);
-    let dirs = scan::scan_dirs(PathBuf::from_str(".").unwrap(), verbose)?;
+    let (base, dirs) = scan::scan_dirs(path, verbose)?;
+    buffer.push_str(&dto::render_config_header(&base));
     for dir in &dirs {
         dir.render_into(&mut buffer)?;
     }
 
-    if found_info_and_abort(&dirs, "==> FOUND FOLLOWING TRACKS:", skip_confirm) {
+    if found_info_and_abort(&dirs, Some(&base), "==> FOUND FOLLOWING TRACKS:", skip_confirm) {
         return Ok(());
     }
 
@@ -159,8 +190,8 @@ fn interactive_command(skip_confirm: bool, verbose: bool) -> Result<()> {
             }
         }
 
-        let parsed_bytes = match dto::deserialize_music_dirs(&buffer, &dirs) {
-            Ok(dirs) => dirs,
+        let parsed = match dto::deserialize_music_dirs(&buffer, &dirs) {
+            Ok(config) => config,
             Err(err) => {
                 eprintln!("Error when trying to parse the edited tags: {err}");
                 match should_abort(skip_confirm) {
@@ -170,42 +201,52 @@ fn interactive_command(skip_confirm: bool, verbose: bool) -> Result<()> {
             }
         };
 
-        if found_info_and_abort(&parsed_bytes, "==> Will save following metadata:", skip_confirm) {
+        if found_info_and_abort(
+            &parsed.dirs,
+            parsed.base_path.as_deref(),
+            "==> Will save following metadata:",
+            skip_confirm,
+        ) {
             return Ok(());
         }
 
-        mp3_tags::save_music_dirs(parsed_bytes)?;
+        mp3_tags::save_music_dirs(parsed.dirs, parsed.base_path.as_deref())?;
         break;
     }
 
     Ok(())
 }
 
-fn print_dirs_info(found_dirs: &[MusicDir], message: &str) {
+fn print_dirs_info(
+    found_dirs: &[MusicDir],
+    base_path: Option<&std::path::Path>,
+    message: &str,
+) {
     println!("\t{message}");
 
-    for (
-        AlbumMetadata {
-            album_artist,
-            album,
-            ..
-        },
-        file,
-    ) in found_dirs
-        .iter()
-        .flat_map(|it| it.music_files.iter().map(|file| (&it.metadata, file)))
-    {
-        let MusicFile {
-            file_path,
-            metadata: TrackMetadata { title, .. },
-        } = file;
-
-        println!("[{album}] {title} ({album_artist})\t[{file_path}]")
+    for dir in found_dirs {
+        for file in &dir.music_files {
+            let MusicFile {
+                file_path,
+                metadata: TrackMetadata { title, .. },
+            } = file;
+            let mut resolved = mp3_tags::resolve_dir_path(base_path, &dir.path);
+            resolved.push(file_path);
+            println!(
+                "[{}] {title} ({})\t[{:?}]",
+                dir.metadata.album, dir.metadata.album_artist, resolved
+            )
+        }
     }
 }
 
-fn found_info_and_abort(found_dirs: &[MusicDir], message: &'static str, skip_confirm: bool) -> bool {
-    print_dirs_info(found_dirs, message);
+fn found_info_and_abort(
+    found_dirs: &[MusicDir],
+    base_path: Option<&std::path::Path>,
+    message: &'static str,
+    skip_confirm: bool,
+) -> bool {
+    print_dirs_info(found_dirs, base_path, message);
     should_abort(skip_confirm)
 }
 

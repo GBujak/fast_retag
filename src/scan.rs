@@ -1,13 +1,22 @@
 use crate::dto::{AlbumMetadata, ImageFile, MusicDir, MusicFile};
 use crate::mp3_tags::get_mp3_metadata;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<Vec<MusicDir>> {
+/// Scan `path` recursively, returning `(base_path, dirs)`.
+///
+/// `base_path` is the canonical (absolute) form of `path`; every
+/// `MusicDir.path` is relative to it (`"."` for the root itself), so a
+/// generated config can be applied from any working directory.
+pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<(PathBuf, Vec<MusicDir>)> {
+    let base = std::fs::canonicalize(&path)
+        .with_context(|| format!("Failed to resolve scan directory {}", path.display()))?;
+    let base = Arc::new(base);
+
     let (result_sender, result_receiver) = crossbeam_channel::unbounded::<Result<MusicDir>>();
     let (subdir_sender, subdir_receiver) = crossbeam_channel::unbounded::<PathBuf>();
 
@@ -24,6 +33,7 @@ pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<Vec<MusicDir>> {
         let subdir_receiver = subdir_receiver.clone();
         let idle = Arc::clone(&idle);
 
+        let base = Arc::clone(&base);
         thread_handles.push(std::thread::spawn(move || {
             if verbose {
                 eprintln!("Started thread [{idx}]");
@@ -59,7 +69,8 @@ pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<Vec<MusicDir>> {
                 if verbose {
                     eprintln!("Thread {idx}: Scanning directory [{subdir:?}]");
                 }
-                let result: Result<(Option<MusicDir>, Vec<PathBuf>)> = scan_dir(&subdir);
+                let result: Result<(Option<MusicDir>, Vec<PathBuf>)> =
+                    scan_dir(&subdir, &base);
 
                 match result {
                     Ok((option_music_dir, subdirs)) => {
@@ -84,7 +95,7 @@ pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<Vec<MusicDir>> {
         }));
     }
 
-    subdir_sender.send(path)?;
+    subdir_sender.send((*base).clone())?;
     drop(result_sender);
     drop(subdir_sender);
 
@@ -100,10 +111,10 @@ pub fn scan_dirs(path: PathBuf, verbose: bool) -> Result<Vec<MusicDir>> {
         results.push(result?);
     }
 
-    Ok(results)
+    Ok(((*base).clone(), results))
 }
 
-fn scan_dir(path: &PathBuf) -> Result<(Option<MusicDir>, Vec<PathBuf>)> {
+fn scan_dir(path: &PathBuf, base: &Path) -> Result<(Option<MusicDir>, Vec<PathBuf>)> {
     let mut music_files: Vec<(u32, MusicFile)> = Vec::new();
     let mut subdirs: Vec<PathBuf> = Vec::new();
     let mut image_files: Vec<ImageFile> = Vec::new();
@@ -140,9 +151,18 @@ fn scan_dir(path: &PathBuf) -> Result<(Option<MusicDir>, Vec<PathBuf>)> {
 
     let music_files = sorted_by_track_number(music_files);
 
+    // Store the dir relative to the scan root; the root itself becomes ".",
+    // so `base_path.join(path)` reproduces the scanned directory on apply.
+    let relative = path.strip_prefix(base).unwrap_or(path.as_path());
+    let relative = if relative.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        assert_unicode_path(relative)
+    };
+
     Ok((
         album_metadata.map(|metadata| MusicDir {
-            path: assert_unicode_path(path),
+            path: relative,
             metadata,
             music_files,
             image_files,

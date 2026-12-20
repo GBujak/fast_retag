@@ -44,7 +44,19 @@ pub fn get_mp3_metadata(path: impl AsRef<Path>, track: u32) -> Result<Metadata> 
     })
 }
 
-pub fn save_music_dirs(dirs: Vec<MusicDir>) -> Result<()> {
+/// Resolve a directory from a config against `base_path` (the scan root
+/// recorded in the config, or the `--root` override). Relative paths are
+/// joined onto the base; absolute paths are used as-is, and a `None` base
+/// (legacy configs) leaves paths relative to the current directory.
+pub fn resolve_dir_path(base_path: Option<&Path>, dir_path: &str) -> PathBuf {
+    let path = Path::new(dir_path);
+    match base_path {
+        Some(base) if !path.is_absolute() => base.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
+pub fn save_music_dirs(dirs: Vec<MusicDir>, base_path: Option<&Path>) -> Result<()> {
     let total_size = dirs.iter().flat_map(|it| it.music_files.iter()).count();
     let mut current = 0;
 
@@ -55,9 +67,10 @@ pub fn save_music_dirs(dirs: Vec<MusicDir>) -> Result<()> {
             year,
         } = dir.metadata;
 
+        let dir_path = resolve_dir_path(base_path, &dir.path);
         let picture_path = dir.image_files.into_iter().find(|it| it.use_as_cover).map(
             |ImageFile { file_path, .. }| {
-                let mut path: PathBuf = dir.path.as_str().into();
+                let mut path = dir_path.clone();
                 path.push(file_path);
                 path
             },
@@ -79,7 +92,7 @@ pub fn save_music_dirs(dirs: Vec<MusicDir>) -> Result<()> {
                 year,
             };
 
-            let mut path: PathBuf = dir.path.as_str().into();
+            let mut path = dir_path.clone();
             path.push(file.file_path);
 
             current += 1;
@@ -125,6 +138,33 @@ fn save_metadata_for_file(path: &str, metadata: Metadata, picture: Option<&Pictu
 
     tag.write_to_path(path, tag.version())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths_join_onto_base() {
+        let base = Some(Path::new("/music"));
+        assert_eq!(
+            resolve_dir_path(base, "Album A"),
+            PathBuf::from("/music/Album A")
+        );
+        assert_eq!(resolve_dir_path(base, "."), PathBuf::from("/music/."));
+    }
+
+    #[test]
+    fn absolute_paths_ignore_base_and_missing_base_is_cwd_relative() {
+        assert_eq!(
+            resolve_dir_path(Some(Path::new("/music")), "/elsewhere/A"),
+            PathBuf::from("/elsewhere/A")
+        );
+        assert_eq!(
+            resolve_dir_path(None, "./Album A"),
+            PathBuf::from("./Album A")
+        );
+    }
 }
 
 fn prepare_tag_picture(image_path: &Path) -> Result<Picture> {
